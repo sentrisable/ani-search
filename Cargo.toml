@@ -29,6 +29,8 @@ aria2-core = "0.2.8"
 russh = "0.62.5"
 html-escape = "0.2.15"
 base64 = "0.23.1"
+url = "2.5.9"
+scraper = "0.29.0"
 
 
 [lints.clippy]

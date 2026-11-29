@@ -9,7 +9,7 @@ use std::{
     process::Command,
     string,
     sync::mpsc::{Receiver, Sender},
-    time::Duration,
+        time::{Duration, Instant},
 };
 
 use chrono::format::parse;
@@ -29,6 +29,22 @@ const DEFAULT_AA_API: &str = "https://api.mkissa.net";
 const DEFAULT_REF_URL: &str = "https://mkissa.to";
 const DEFAULT_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0";
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct Subtitles {
+    pub default: bool,
+    pub label: String,
+    pub lang: String,
+    pub src: String,
+
+}
+
+#[derive(Clone, Debug)]
+struct Cached<T> {
+    expires_at: Instant,
+    value: T,
+}
+
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub enum VideoPlayer {

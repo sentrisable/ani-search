@@ -27,7 +27,29 @@ use rfd::FileDialog;
 use tokio::runtime::Runtime;
 
 use ani_search::{
-    Config, Edge, Translation, VideoPlayer, WatchStatus, anilist, anilist_search_shows, anilist_user_shows::{self, List}, animeschedule, capitalize_word, check_credentials, clean_string, create_rpc_client, episodes, get_config, hianime::*, search_anilist, update_discord_status, update_progress, update_settings, write_to_log,
+    Config, 
+    Edge, 
+    Translation, 
+    VideoPlayer, 
+    WatchStatus, 
+    Subtitles,
+    anilist, 
+    anilist_search_shows, 
+    anilist_user_shows::{self, List}, 
+    animeschedule, 
+    capitalize_word, 
+    check_credentials, 
+    clean_string, 
+    create_rpc_client, 
+    episodes, 
+    get_config, 
+    hianime::*, 
+    anikoto::*,
+    search_anilist, 
+    update_discord_status, 
+    update_progress, 
+    update_settings, 
+    write_to_log,
 };
 
 fn main() -> Result<()> {
@@ -61,6 +83,21 @@ impl Default for SearchProvider {
         Self::Anilist
     }
 }
+
+#[derive(Debug, PartialEq)]
+enum StreamProvider {
+    AniKoto,
+    HiAnime,
+}
+
+impl Default for StreamProvider {
+    fn default() -> Self {
+        Self::AniKoto
+    }
+}
+
+
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum Pages {
     Init,
@@ -91,7 +128,8 @@ struct Player {
 struct Main {
     config: Config,
     pages: Pages,
-    provider: SearchProvider,
+    search_provider: SearchProvider,
+    stream_provider: StreamProvider,
     panel_extended: bool,
     previous_page: Vec<Pages>,
     player_locations: Arc<Mutex<HashMap<String, String>>>,
@@ -121,21 +159,36 @@ struct Main {
     ani_db_episodes: Vec<HiAnimeEpisode>,
     episode_quality: HiAnimeLinks,
 
+    anikoto_show:AniKotoId,
+    anikoto_streams: AniKotoLinks,
+
     hianime_tx: Sender<HiAnimeId>,
     hianime_rx: Receiver<HiAnimeId>,
 
     hianime_quality_tx: Sender<HiAnimeLinks>,
     hianime_quality_rx: Receiver<HiAnimeLinks>,
+
+    anikoto_tx: Sender<AniKotoId>,
+    anikoto_rx: Receiver<AniKotoId>,
+
+    anikoto_stream_tx: Sender<AniKotoLinks>,
+    anikoto_stream_rx: Receiver<AniKotoLinks>,
+
+    
 }
 
 impl Default for Main {
     fn default() -> Self {
         let (hianime_tx, hianime_rx) = std::sync::mpsc::channel();
         let (hianime_quality_tx, hianime_quality_rx) = std::sync::mpsc::channel();
+        let (anikoto_tx, anikoto_rx) = std::sync::mpsc::channel();
+        let (anikoto_stream_tx, anikoto_stream_rx) = std::sync::mpsc::channel();
+        
         Self {
             config: Config::default(),
             pages: Pages::Init,
-            provider: SearchProvider::default(),
+            search_provider: SearchProvider::default(),
+            stream_provider:StreamProvider::default(),
             panel_extended: false,
             previous_page: Vec::new(),
             player_locations: Arc::new(Mutex::new(HashMap::new())),
@@ -165,10 +218,18 @@ impl Default for Main {
             ani_db_episodes: Vec::new(),
             episode_quality: HiAnimeLinks::default(),
 
+            anikoto_show: AniKotoId::default(),
+            anikoto_streams: AniKotoLinks::default(),
+
             hianime_tx,
             hianime_rx,
             hianime_quality_tx,
             hianime_quality_rx,
+
+            anikoto_tx,
+            anikoto_rx,
+            anikoto_stream_tx,
+            anikoto_stream_rx,
         }
     }
 }
@@ -206,8 +267,8 @@ impl Main {
         &self,
         media_title: &str,
         link: &str,
-        referrer: &str,
-        subs: Vec<Subtitles>,
+        referrer: Option<&str>,
+        subs: Option<Vec<Subtitles>>,
         audio: &Option<Vec<HiAnimeAudioLink>>
     ) -> Result<process::Child, std::io::Error> {
         let audio_file = match audio{
@@ -222,22 +283,35 @@ impl Main {
             },
             None => String::default()
         };
-        let subs_cmd = format!("--sub-file={}", if !subs.is_empty(){&subs[0].src} else {""});
+        
         
         let spawn = match self.config.app_settings.video_player {
-            VideoPlayer::MPV => process::Command::new("mpv")
-                .arg(&format!("--referrer={referrer}"))
-                .arg(&format!("--audio-file={audio_file}"))
-                .arg(&subs_cmd)
+            VideoPlayer::MPV => {
+                let mut mpv = process::Command::new("mpv");
+                mpv
                 .arg("--tls-verify=no")
                 .arg("--cache=yes")
                 .arg("--save-position-on-quit=yes")
                 .arg(&format!("--force-media-title={}", media_title))
                 .arg(link)
-                .stderr(Stdio::null())
-                .spawn(),
+                .stderr(Stdio::null());
+                if referrer.is_some(){
+                    let refer = &referrer.unwrap();
+                    mpv.arg(&format!("--referrer={refer}", ));
+            
+                }
+                if subs.is_some(){
+                    if let Some(sub) = subs{
+                        let subs_cmd = format!("--sub-file={}", if !sub.is_empty(){&sub[0].src} else {""});
+                        mpv.arg(&subs_cmd);    
+                    }
+                }
+                if audio.is_some(){
+                    mpv.arg(&format!("--audio-file={audio_file}"));
+                }
+                mpv.spawn()},
             VideoPlayer::VLC => process::Command::new("vlc")
-                .arg(&format!("--http-referrer={referrer}"))
+                //.arg(&format!("--http-referrer={referrer}"))
                 .arg(&format!("--meta-title={}", media_title))
                 .arg(media_title)
                 .arg(link)
@@ -462,47 +536,84 @@ impl eframe::App for Main {
 
         if let Some(user_preferred) = &title.user_preferred
             && ui.button("Watch Sub").clicked(){
-            if let Ok(client)= HiAnimeClient::new(){
-                let tx = self.hianime_tx.clone();
-                let ctx = ui.ctx().clone();
-                let show_title = user_preferred.clone();
-                let title = title.clone();
-                self.mode = String::from("sub");
+                match self.stream_provider{
+                    StreamProvider::HiAnime=> {
+                        if let Ok(client)= HiAnimeClient::new(){
+                            let tx = self.hianime_tx.clone();
+                            let ctx = ui.ctx().clone();
+                            let show_title = user_preferred.clone();
+                            let title = title.clone();
+                            self.mode = String::from("sub");
 
-                tokio::spawn(async move{
-                    let english = match &title.english{
-                        Some(e) => e.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
-                        None => "".to_string()
-                    };
-                    let romanji = match &title.romaji{
-                        Some(r) => r.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
-                        None => "".to_string()
-                    };
-                    let show_title = clean_string(&show_title);
-                    let shows = client.search(&show_title).await.expect("Unable to process query");
-                    for s in &shows{
-                        if let Some(id) = &s.hianime_id && id.contains("uncensored"){
-                        dbg!("uncensored");
+                            tokio::spawn(async move{
+                                let english = match &title.english{
+                                    Some(e) => e.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
+                                    None => "".to_string()
+                                };
+                                let romanji = match &title.romaji{
+                                    Some(r) => r.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
+                                    None => "".to_string()
+                                };
+                                let show_title = clean_string(&show_title);
+                                let shows = client.search(&show_title).await.expect("Unable to process query");
+                                for s in &shows{
+                                    if let Some(id) = &s.hianime_id && id.contains("uncensored"){
+                                    dbg!("uncensored");
 
-                            if let Some(show ) = shows.iter().find(|x|
-                                clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&romanji.to_lowercase()) ||
-                                clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&english.to_lowercase()))
-                                {
-                                    let _ = tx.send(show.clone());
-                                }
+                                        if let Some(show ) = shows.iter().find(|x|
+                                            clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&romanji.to_lowercase()) ||
+                                            clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&english.to_lowercase()))
+                                            {
+                                                let _ = tx.send(show.clone());
+                                            }
 
-                            } else {
-                                if let Some(show ) = shows.iter().find(|x|
-                                    clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&romanji.to_lowercase()) ||
-                                    clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&english.to_lowercase()))
-                                    {
-                                        let _ = tx.send(show.clone());
-                                    };
-                                }
-                            ctx.request_repaint();
+                                        } else {
+                                            if let Some(show ) = shows.iter().find(|x|
+                                                clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&romanji.to_lowercase()) ||
+                                                clean_string(&x.title.clone().unwrap_or_default()).to_lowercase().contains(&english.to_lowercase()))
+                                                {
+                                                    let _ = tx.send(show.clone());
+                                                };
+                                            }
+                                        ctx.request_repaint();
+                                    }
+                                });
                         }
-                    });
-            }
+                    }, 
+                    StreamProvider::AniKoto => {
+                        if let Ok(client) = AniKotoClient::new(){
+                            let tx =self.anikoto_tx.clone();
+                            let ctx = ui.ctx().clone();
+                            let show_title = user_preferred.clone();
+                            let title = title.clone();
+                            self.mode = String::from("sub");
+                            tokio::spawn(async move{
+                                let english = match &title.english{
+                                    Some(e) => e.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
+                                    None => "".to_string()
+                                };
+                                let romanji = match &title.romaji{
+                                    Some(r) => r.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
+                                    None => "".to_string()
+                                };
+                                let show_title = match &title.romaji{
+                                    Some(r) => r.clone(),
+                                    None => match &title.english{
+                                        Some(e) => e.clone(),
+                                        None => "".to_string()
+                                    }
+                                };
+                                let shows = client.search(&show_title).await.expect("Unable to process query");
+                                for s in &shows{
+                                    dbg!(&s);
+                                    let _ = tx.send(s.clone());
+                                    ctx.request_repaint();
+                                    }
+                                });
+                        }
+
+                    }
+        }
         }
         if let Some(user_preferred) = &title.user_preferred
             && ui.button("Watch Dub").clicked(){
@@ -565,15 +676,117 @@ impl eframe::App for Main {
         //     }
         }
         });
-        if let Ok(show) = self.hianime_rx.try_recv(){
-            self.ani_db_show = show;
+        if self.stream_provider == StreamProvider::HiAnime{
+            if let Ok(show) = self.hianime_rx.try_recv(){
+                self.ani_db_show = show;
+            }
         }
+        if self.stream_provider == StreamProvider::AniKoto{
+            if let Ok(show) = self.anikoto_rx.try_recv(){
+                self.anikoto_show = show;
+            }
+        }
+        
+
         let title = match &self.ani_db_show.title{
         Some(t) => t,
-        None => &"No Title Available".to_string()
+            None => &"No Title Available".to_string()
         };
 
 
+
+        match &self.anikoto_show.episodes{
+            Some(episodes) => {
+                let selected = vec![false; episodes.len()];
+                for (i, episode) in episodes.clone().iter().enumerate(){
+                    ui.horizontal(|ui|{
+                        if ui.selectable_label(selected[i], format!("Episode: {}", episode.data_num)).clicked(){
+                            self.selected_episode = episode.data_num.clone();
+                            if let Ok(client) = AniKotoClient::new(){
+                                let tx = self.anikoto_stream_tx.clone();
+                                let ctx = ui.ctx().clone();
+                                let id = self.anikoto_show.anikoto_id.clone().unwrap().clone();
+                                let mode = self.mode.clone();
+                                let token = episode.token.clone();
+                                let episode = episode.data_num.clone();
+                                
+                                tokio::spawn(async move {
+                                    let episode_links = client.get_streams(&mode, &id, &episode, &token).await.expect("Unable to get episodes");
+                                    let _ = tx.send(episode_links);
+                                    ctx.request_repaint();
+                                });
+                                
+                            }
+                        }
+                    });
+                    if self.selected_episode == episode.data_num.to_string(){
+                        if let Ok(stream_link) = self.anikoto_stream_rx.try_recv(){
+                            self.anikoto_streams = stream_link;
+                        }
+
+                        ui.horizontal(|ui|{
+                            let links = match self.anikoto_streams.streams.clone(){
+                                Some(v) => v,
+                                None => vec![]
+                            };
+
+                            for (i, stream) in links.iter().enumerate(){
+                                let selected = vec![false; links.len()];
+                                let color = if ui.theme() == egui::Theme::Dark{
+                                    Color32::from_rgb(121, 138, 179)
+                                } else {
+                                    Color32::from_rgb(0, 255, 255)
+                                };
+                                let label = egui::Button::new(stream.name.clone())
+                                .selected(selected[i])
+                                .fill(color);
+                                    if ui.add(label).clicked(){
+                                        let show_title = match &self.ani_db_show.title{
+                                            Some(title) => title,
+                                            None => &"".to_string()
+                                        };
+                                        let media_title = format!("\"{} Episode {}\"", show_title, &self.selected_episode);    
+                                        if self.player.spawned && self.player.process_id > 0{
+                                        #[cfg(unix)]
+                                        match process::Command::new("kill").args(["-9", &self.player.process_id.to_string()]).output(){
+                                            Ok(process) => () ,
+                                            Err(e) => ()
+                                        };
+                                    }
+                                    match self.spawn_player(&media_title, &stream.url,None,None, &None ){
+                                    Ok(spawned) => {
+                                        match &mut self.discord_rpc_client{
+                                            Some(client) => {
+                                                update_discord_status(client, show_title);
+                                            }
+                                            None => ()
+                                        }
+                                    self.player.spawned= true;
+                                    self.player.process_id = spawned.id();
+                                    if self.anilist_token().is_some() && let Some(show_id) = self.anilist_selected_show.id{
+                                    let duration = self.anilist_selected_show.duration.unwrap_or_default();
+
+                                    if duration.to_string() != self.selected_episode{
+                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Watching, &self.anilist_token().clone());
+                                    }else{
+                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Completed, &self.anilist_token().clone());
+                                    }
+        }
+
+
+
+        },
+        Err(e) => {dbg!(e);}
+
+        }
+                                    }
+                            }
+                        });
+                    }
+                }
+            },
+            None => {}
+        }
 
 
         match &mut self.ani_db_show.episodes {
@@ -617,10 +830,10 @@ impl eframe::App for Main {
                         Color32::from_rgb(0, 255, 255)
                     };
 
-        let label = egui::Button::new(episode.clone().quality)
-        .selected(selected[i])
-        .fill(color)
-        ;
+                    let label = egui::Button::new(episode.clone().quality)
+                    .selected(selected[i])
+                    .fill(color)
+                    ;
 
         if ui.add(label).clicked(){
         let show_title = match &self.ani_db_show.title{
@@ -637,7 +850,7 @@ impl eframe::App for Main {
         }
 
 
-        match self.spawn_player(&media_title, &episode.embed_url, &episode.referrer, episode.sub.clone(), &audio_links ){
+        match self.spawn_player(&media_title, &episode.embed_url, Some(&episode.referrer), Some(episode.sub.clone()), &audio_links ){
         Ok(spawned) => {
         match &mut self.discord_rpc_client{
         Some(client) => {
@@ -903,71 +1116,78 @@ impl eframe::App for Main {
 
         },
         Pages::Settings => {
-        ui.horizontal(|ui|{
-        if ui.button("<").clicked(){
-        self.pages = self.back();
-        }
-        ui.heading("AniSearch Settings");
-        ui.separator();
+            ui.horizontal(|ui|{
+                if ui.button("<").clicked(){
+                    self.pages = self.back();
+                }
+                ui.heading("AniSearch Settings");
+                ui.separator();
 
-        });
+            });
         //dbg!(&self.config.app_settings);
 
-        egui::Grid::new("settings")
-        .num_columns(2)
-        .spacing([40.0, 10.0])
-        .show(ui, |ui| {
-        ui.label("Theme");
-        let prev_theme= ui.theme();
-        egui::widgets::global_theme_preference_buttons(ui);
-        if prev_theme != ui.theme(){
-        self.color_theme = ui.theme();
-        }
-        ui.end_row();
+            egui::Grid::new("settings")
+            .num_columns(2)
+            .spacing([40.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Theme");
+                let prev_theme= ui.theme();
+                egui::widgets::global_theme_preference_buttons(ui);
+                if prev_theme != ui.theme(){
+                    self.color_theme = ui.theme();
+                }
+                ui.end_row();
 
-        ui.label("Allow Adult");
-        ui.add(egui::Checkbox::without_text(&mut self.config.app_settings.allow_adult));
-        ui.end_row();
+                ui.label("Selected Stream Provider");
+                egui::ComboBox::new("stream_provider", "").selected_text(format!("{:?}",&self.stream_provider)).show_ui(ui, |ui|{
+                    ui.selectable_value(&mut self.stream_provider, StreamProvider::AniKoto, "AniKoto");
+                    ui.selectable_value(&mut self.stream_provider, StreamProvider::HiAnime, "HiAnime");
+                }) ;
+                ui.end_row();
 
 
-        ui.label("Selected Media Player");
-        egui::ComboBox::new("media_player", "").selected_text(format!("{}",&self.config.app_settings.video_player)).show_ui(ui, |ui|{
-        if let Ok(player_locations) = self.player_locations.lock(){
-        if player_locations.get("mpv").is_some(){
-        ui.selectable_value(&mut self.config.app_settings.video_player, VideoPlayer::MPV, "MPV");
-        }
-        if player_locations.get("vlc").is_some(){
-        ui.selectable_value(&mut self.config.app_settings.video_player, VideoPlayer::VLC, "VLC");
-        }
-        }
-        }) ;
-        ui.end_row();
+                ui.label("Allow Adult");
+                ui.add(egui::Checkbox::without_text(&mut self.config.app_settings.allow_adult));
+                ui.end_row();
 
-        ui.label("Download Directory");
-        ui.horizontal(|ui|{
-        ui.add(egui::TextEdit::singleline(&mut self.config.app_settings.download_dir));
-        if ui.button("📁").clicked(){
-        if let Some(folder) = FileDialog::new().set_directory("/").pick_folder(){ 
-        self.config.app_settings.download_dir = match folder.to_str(){
-        Some(f) => f.to_string(),
-        None => "Unable to get Folder Path".to_string()
-        }
-        }
-        }
-        });
-        });
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui|{
-        ui.horizontal(|ui|{
-        if ui.button("Save").clicked(){
-        update_settings(&self.config);
-        self.previous_page.push(self.pages);
-        self.pages = Pages::Main;
-        }
-        if ui.button("Apply").clicked(){
-            update_settings(&self.config);
-        }
+                ui.label("Selected Media Player");
+                egui::ComboBox::new("media_player", "").selected_text(format!("{}",&self.config.app_settings.video_player)).show_ui(ui, |ui|{
+                    if let Ok(player_locations) = self.player_locations.lock(){
+                        if player_locations.get("mpv").is_some(){
+                            ui.selectable_value(&mut self.config.app_settings.video_player, VideoPlayer::MPV, "MPV");
+                        }
+                        if player_locations.get("vlc").is_some(){
+                            ui.selectable_value(&mut self.config.app_settings.video_player, VideoPlayer::VLC, "VLC");
+                        }
+                    }
+                }) ;
+                ui.end_row();
 
-        });
+                ui.label("Download Directory");
+                ui.horizontal(|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut self.config.app_settings.download_dir));
+                        if ui.button("📁").clicked(){
+                            if let Some(folder) = FileDialog::new().set_directory("/").pick_folder(){ 
+                                self.config.app_settings.download_dir = match folder.to_str(){
+                                    Some(f) => f.to_string(),
+                                    None => "Unable to get Folder Path".to_string()
+                                }
+                            }   
+                        }
+                    });
+                });
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui|{
+                ui.horizontal(|ui|{
+                if ui.button("Save").clicked(){
+                    update_settings(&self.config);
+                    self.previous_page.push(self.pages);
+                    self.pages = Pages::Main;
+                }
+                if ui.button("Apply").clicked(){
+                    update_settings(&self.config);
+                }
+
+            });
 
         });
         },

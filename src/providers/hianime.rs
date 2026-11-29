@@ -9,10 +9,10 @@ use std::{
     error::Error,
     io::BufWriter,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration
 };
 
-use crate::DEFAULT_AGENT;
+use crate::{DEFAULT_AGENT, Subtitles, Cached};
 
 const DEFAULT_HIANIME_API: &str = "https://hianime.at";
 const DEFAULT_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -61,22 +61,6 @@ pub struct HiAnimeAudioLink {
     pub group_id: String,
     pub def: bool,
     pub auto_select: bool
-}
-
-
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct Subtitles {
-    pub default: bool,
-    pub label: String,
-    pub lang: String,
-    pub src: String,
-
-}
-
-#[derive(Clone, Debug)]
-struct Cached<T> {
-    expires_at: Instant,
-    value: T,
 }
 
 #[derive(Clone, Debug)]
