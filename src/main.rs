@@ -725,61 +725,67 @@ impl eframe::App for Main {
                         }
 
                         ui.horizontal(|ui|{
+
                             let links = match self.anikoto_streams.streams.clone(){
                                 Some(v) => v,
                                 None => vec![]
                             };
-
-                            for (i, stream) in links.iter().enumerate(){
-                                let selected = vec![false; links.len()];
+                            
+                            if !links.is_empty(){
+                                let streams = &links[0].resolutions;
+                            
+                            for (i, stream) in streams.iter().enumerate(){
+                                let selected = vec![false; streams.len()];
                                 let color = if ui.theme() == egui::Theme::Dark{
                                     Color32::from_rgb(121, 138, 179)
                                 } else {
                                     Color32::from_rgb(0, 255, 255)
                                 };
-                                let label = egui::Button::new(stream.name.clone())
+                                let label = egui::Button::new(stream.resolution.clone())
                                 .selected(selected[i])
                                 .fill(color);
                                     if ui.add(label).clicked(){
+                                        
                                         let show_title = match &self.ani_db_show.title{
                                             Some(title) => title,
                                             None => &"".to_string()
                                         };
                                         let media_title = format!("\"{} Episode {}\"", show_title, &self.selected_episode);    
                                         if self.player.spawned && self.player.process_id > 0{
-                                        #[cfg(unix)]
-                                        match process::Command::new("kill").args(["-9", &self.player.process_id.to_string()]).output(){
-                                            Ok(process) => () ,
-                                            Err(e) => ()
-                                        };
-                                    }
-                                    match self.spawn_player(&media_title, &stream.url,None,None, &None ){
-                                    Ok(spawned) => {
-                                        match &mut self.discord_rpc_client{
-                                            Some(client) => {
-                                                update_discord_status(client, show_title);
-                                            }
-                                            None => ()
+                                            #[cfg(unix)]
+                                            match process::Command::new("kill").args(["-9", &self.player.process_id.to_string()]).output(){
+                                                Ok(process) => () ,
+                                                Err(e) => ()
+                                            };
                                         }
-                                    self.player.spawned= true;
-                                    self.player.process_id = spawned.id();
-                                    if self.anilist_token().is_some() && let Some(show_id) = self.anilist_selected_show.id{
-                                    let duration = self.anilist_selected_show.duration.unwrap_or_default();
+                                        match self.spawn_player(&media_title, &stream.url,Some(&stream.headers.referrer), None, &None ){
+                                            Ok(spawned) => {
+                                                match &mut self.discord_rpc_client{
+                                                    Some(client) => {
+                                                        update_discord_status(client, show_title);
+                                                    }
+                                                    None => ()
+                                                }
+                                                self.player.spawned= true;
+                                                self.player.process_id = spawned.id();
+                                                if self.anilist_token().is_some() && let Some(show_id) = self.anilist_selected_show.id{
+                                                    let duration = self.anilist_selected_show.duration.unwrap_or_default();
 
-                                    if duration.to_string() != self.selected_episode{
-                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Watching, &self.anilist_token().clone());
-                                    }else{
-                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Completed, &self.anilist_token().clone());
+                                                    if duration.to_string() != self.selected_episode{
+                                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Watching, &self.anilist_token().clone());
+                                                    }else{
+                                                        anilist::update_progress(&show_id, Some(&self.selected_episode.clone()), &anilist::WatchStatus::Completed, &self.anilist_token().clone());
+                                                    }
+                                                }
+
+
+
+                                            },
+                                            Err(e) => {dbg!(e);}
+
+                                        }
                                     }
-        }
-
-
-
-        },
-        Err(e) => {dbg!(e);}
-
-        }
-                                    }
+                            }
                             }
                         });
                     }

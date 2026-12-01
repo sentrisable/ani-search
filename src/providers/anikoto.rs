@@ -1,3 +1,4 @@
+use aria2_core::selector::param_expander;
 use base64::prelude::*;
 use image::imageops::replace;
 use regex::{Regex, RegexBuilder};
@@ -7,6 +8,8 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap, error::Error, fs::OpenOptions, io::BufWriter, sync::{Arc, Mutex}, time::{Duration, Instant},
 };
+
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use scraper::{Html, Selector};
 
 use url::Url;
@@ -41,7 +44,7 @@ pub struct AniKotoEpisode {
 
 #[derive(Clone, Debug, Default)]
 pub struct AniKotoLinks {
-    pub streams: Option<Vec<AniKotoStreamLink>>,
+    pub streams: Option<Vec<AniKotoServerLink>>,
 }
 
 
@@ -52,14 +55,33 @@ pub struct AniKotoEpisodeLink {
     pub token:String,
 }
 
+#[derive(Debug, Default)]
+struct AnikotoDecoder{
+    key: String,
+    iv: String,
+    secret: String,
+    ttl: u64
+}
 
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct AniKotoServerLink {
+    pub name: String,
+    pub resolutions: Vec<AniKotoStreamLink>
+}
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AniKotoStreamLink {
-    pub name: String,
+    pub resolution: String,
+    pub headers: AniKotoStreamHeaders,
     pub url: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+
+pub struct AniKotoStreamHeaders{
+    pub referrer: String,
+    pub origin: String,
+}
 
 
 
@@ -266,11 +288,10 @@ impl AniKotoClient {
         episode: &str,
         token: &str
     ) -> Result<AniKotoLinks, Box<dyn Error>>{
-        let search_url = format!(
+        let episode_url = format!(
             "{}/{}/ep-{}",
             self.inner.anikoto_api, show_title, episode
         );
-        dbg!(&search_url);
         
         let mut server_url = Url::parse(&format!("{}/ajax/server/list", self.inner.anikoto_api))?;
         server_url.query_pairs_mut().append_pair("servers", token);
@@ -288,12 +309,20 @@ impl AniKotoClient {
         let json:Value = serde_json::from_str(&response)?;
         let servers = self.parse_streams(&json, mode)?;
         dbg!(&servers);
-        let mut server_vec: Vec<AniKotoStreamLink> = vec![];
+        let mut server_vec: Vec<AniKotoServerLink> = vec![];
         for server in servers{
-            let url = self.resolve_server(&server, &search_url).await?;
-            server_vec.push(
-                AniKotoStreamLink { name: server.label, url }
-            );
+            let url = self.resolve_server(&server, &episode_url).await?;
+            let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
+            //dbg!(&sources);
+            if let Some(source_url) = sources["sources"]["file"].as_str(){
+                let url = Url::parse(&url)?;
+                let origin = &url.origin().ascii_serialization();
+                let streams = self.parse_source_url(origin, source_url).await?;
+                server_vec.push(
+                AniKotoServerLink { name: server.label, resolutions: streams }
+            );    
+            }
+            
         }
         let anikoto_links = AniKotoLinks{streams: Some(server_vec)};
 
@@ -352,6 +381,240 @@ impl AniKotoClient {
         let url = response["result"]["url"].to_string().replace("\"", "");
         
         Ok(url)
+    }
+
+    async fn extract_source(
+        &self,
+        embed: &str,
+        provider: &str,
+        episode_url: &str,
+        mode: &str
+    )-> Result<Value, Box<dyn Error>>{
+        dbg!(&embed);
+        let url = Url::parse(embed)?;
+        let origin = url.origin().ascii_serialization();
+        let html = self
+        .inner
+        .http
+        .get(embed)
+        .header(header::REFERER, episode_url)
+        .send()
+        .await?
+        .text()
+        .await?;
+        
+        let data_re = Regex::new(r#"(?i)\bdata-id=["'](\d+)["']"#)?;
+        let id = data_re.captures(&html)
+            .map(|captures| captures[1].to_owned()).unwrap_or_default();
+
+        let mut source_url = Url::parse(&format!("{origin}/stream/getSourcesNew"))?;
+        source_url.query_pairs_mut()
+        .append_pair("id", &id)
+        .append_pair("mode", mode);
+        
+        dbg!(&source_url);
+        
+        let response= self
+        .inner
+        .http
+        .get(source_url)
+        .header(header::REFERER, embed)
+        .header(header::ORIGIN, &origin)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header(header::ACCEPT, "application/json, text/javascript, */*; q=0.01")
+        .send()
+        .await?
+        .text()
+        .await?;
+
+        let mut response_json: Value = serde_json::from_str(&response)?;
+        let encoding = &response_json["enc"];
+        if let Some(enc) = encoding.as_str(){
+            
+            let script_url = Html::parse_fragment(&html)
+                .select(&Selector::parse("script[src]")?)
+                .find_map(|element| {
+                    let src = element.value().attr("src")?;
+                    if src.contains("e1-player"){
+                        Some(src.to_string())
+                    } else{
+                        None
+                    }
+                }).ok_or_else(|| "missing script")?;
+            
+                
+            let script= if script_url.starts_with("//")
+                {
+                    format!("https:{script_url}")
+                } else if script_url.starts_with('/'){
+                    format!("{}{}", origin, script_url)
+                } else {
+                    script_url
+                };
+                
+                let decoder = self.get_decoder(embed, &script).await?;
+
+                let mut decrypted = self.decrypt(enc, &decoder.key, &decoder.iv)?;
+
+                fn recursively_sign(v: &mut Value, secret: &str, ttl: u64) {
+                    match v {
+                        Value::String(s) => {
+                            if let Ok(signed) = signed_url(s, secret, ttl) {
+                                *s = signed;
+                            }
+                        }
+                        Value::Array(arr) => {
+                            for item in arr.iter_mut() {
+                                recursively_sign(item, secret, ttl);
+                            }
+                        }
+                        Value::Object(obj) => {
+                            for (k, val) in obj.iter_mut() {
+                                if k == "file" || k == "url" || k == "src" {
+                                    if let Value::String(s) = val
+                                        && let Ok(signed) = signed_url(s, secret, ttl)
+                                    {
+                                        *s = signed;
+                                    }
+                                } else {
+                                    recursively_sign(val, secret, ttl);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                recursively_sign(&mut decrypted, &decoder.secret, decoder.ttl);
+                response_json.as_object_mut().unwrap().insert("sources".to_string(), decrypted);
+            }
+        Ok(response_json)
+    }
+
+    async fn get_decoder(
+        &self,
+        embed: &str,
+        script_url: &str
+    ) -> Result<AnikotoDecoder, Box<dyn Error>>{
+        let response= self
+        .inner
+        .http
+        .get(script_url)
+        .header(header::REFERER, embed)
+        .send()
+        .await?
+        .text()
+        .await?;
+    
+        let mut decoder = AnikotoDecoder::default();
+
+        let params_re = Regex::new(r#"\bconst\s+[\w$]+="((?:\\.|[^"\\])*)",[\w$]+="((?:\\.|[^"\\])*)",[\w$]+="((?:\\.|[^"\\])*)",[\w$]+=(\d+);function\s+[\w$]+\("#).unwrap();
+        for captures in params_re.captures_iter(&response) {
+            let m = captures.get(0).unwrap();
+            let end = m.end();
+            let limit = (end + 2500).min(response.len());
+            if response[end..limit].contains("AES-CBC") {
+                let parse = |s: &str| -> String {
+                    serde_json::from_str(&format!("\"{}\"", s)).unwrap_or_else(|_| s.to_string())
+                };
+                decoder.key = parse(&captures[1]);
+                decoder.iv = parse(&captures[2]);
+                decoder.secret = parse(&captures[3]);
+                decoder.ttl = captures[4].parse::<u64>().unwrap_or(0);
+                return Ok(decoder);
+            }
+        }
+
+        Ok(decoder)
+    }
+
+    fn decrypt(
+        &self,
+        encoding: &str,
+        key: &str,
+        iv: &str
+    ) -> Result<Value, Box<dyn Error>>{
+            let mut key_bytes = [0u8; 32];
+    let key_src = key.as_bytes();
+    let key_len = key_src.len().min(32);
+    key_bytes[..key_len].copy_from_slice(&key_src[..key_len]);
+
+    let mut iv_bytes = [0u8; 16];
+    let iv_src = iv.as_bytes();
+    let iv_len = iv_src.len().min(16);
+    iv_bytes[..iv_len].copy_from_slice(&iv_src[..iv_len]);
+
+    let mut enc = encoding.to_string();
+    if !enc.len().is_multiple_of(4) {
+        enc.push_str(&"=".repeat(4 - (enc.len() % 4)));
+    }
+    let mut encrypted = base64::engine::general_purpose::URL_SAFE
+        .decode(enc)?;
+    let pt = cbc::Decryptor::<aes::Aes256>::new(&key_bytes.into(), &iv_bytes.into())
+        .decrypt_padded::<aes::cipher::block_padding::Pkcs7>(&mut encrypted)?;
+
+    let json_str = std::str::from_utf8(pt)?;
+    let value = serde_json::from_str(json_str)?;
+    Ok(value)
+    
+    }
+
+    async fn parse_source_url(
+        &self,
+        origin: &str,
+        source_url: &str
+    )-> Result<Vec<AniKotoStreamLink>, Box<dyn Error>>{
+        let response =
+        self
+        .inner
+        .http
+        .get(source_url)
+        .header(header::REFERER, &format!("{origin}/"))
+        .header(header::ORIGIN, origin)
+        .header(header::USER_AGENT, self.inner.user_agent.clone())
+        .send()
+        .await?
+        .text()
+        .await?;
+        //let mut resolutions = vec![];
+        dbg!(&source_url);
+        
+        let url = Url::parse(source_url)?;
+        let resolution_re = Regex::new(r#"(?i)RESOLUTION=\d+x(\d+)"#)?;
+        
+        let lines: Vec<_> = response.lines().collect();
+        let mut resolutions = vec![];
+        for (index, line) in lines.iter().enumerate(){
+            dbg!(&line);
+            if !line.contains("#EXT-X-STREAM-INF"){
+                continue;
+            }
+            let stream_res = resolution_re
+                .captures(line)
+                .map(|caps| format!("{}p", &caps[1]))
+                .unwrap_or_else(||"No Resolution".to_string());
+            if let Some(path) = lines[index + 1..]
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            {
+
+                let stream_url = url.join(path)?.to_string();
+                dbg!(&stream_url);
+                let stream_headers = AniKotoStreamHeaders{
+                    referrer: format!("{origin}/"),
+                    origin: origin.to_string(),
+                };
+                let stream = AniKotoStreamLink{
+                    resolution: stream_res,
+                    headers: stream_headers,
+                    url: stream_url
+                };
+                resolutions.push(stream)
+
+            }
+        }
+
+        Ok(resolutions)
     }
 
     // pub async fn get_episode_m3u8(
@@ -539,3 +802,43 @@ impl AniKotoClient {
     //     Ok(links)
     // }
 }
+
+fn signed_url(url: &str, secret: &str, ttl: u64) -> Result<String, Box<dyn Error>> {
+    let mut parsed =
+        Url::parse(url)?;
+    if parsed.query_pairs().any(|(k, _)| k == "token") {
+        return Ok(url.to_string());
+    }
+
+    let path = parsed.path();
+    let re = Regex::new(r"(?i)/([a-f0-9]{32})/([a-f0-9]{32})/").unwrap();
+    let captures = re.captures(path).ok_or_else(|| "Unexpected CDN Path")?;
+
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + ttl;
+    let message = format!(
+        "{}|{}/{}",
+        expires,
+        captures[1].to_ascii_lowercase(),
+        captures[2].to_ascii_lowercase()
+    );
+
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())?;
+    mac.update(message.as_bytes());
+    let signature = mac.finalize().into_bytes();
+
+    let encode =
+        |value: &[u8]| -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value) };
+    let token = format!("{}.{}", encode(message.as_bytes()), encode(&signature));
+
+    parsed.query_pairs_mut().append_pair("token", &token);
+    Ok(parsed.to_string())
+}
+
