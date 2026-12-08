@@ -1,5 +1,6 @@
 use aria2_core::selector::param_expander;
 use base64::prelude::*;
+use egui::WidgetType::Label;
 use image::imageops::replace;
 use regex::{Regex, RegexBuilder};
 use reqwest::{Client, Response, StatusCode, header};
@@ -45,6 +46,7 @@ pub struct AniKotoEpisode {
 #[derive(Clone, Debug, Default)]
 pub struct AniKotoLinks {
     pub streams: Option<Vec<AniKotoServerLink>>,
+    pub subs: Option<Vec<AniKotoSubtitleLink>>
 }
 
 
@@ -67,6 +69,13 @@ struct AnikotoDecoder{
 pub struct AniKotoServerLink {
     pub name: String,
     pub resolutions: Vec<AniKotoStreamLink>
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct AniKotoSubtitleLink {
+    pub default: bool,
+    pub link: String,
+    pub label: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -308,12 +317,25 @@ impl AniKotoClient {
         .await?;
         let json:Value = serde_json::from_str(&response)?;
         let servers = self.parse_streams(&json, mode)?;
-        dbg!(&servers);
+        let mut caption_vec: Vec<AniKotoSubtitleLink> = vec![];
         let mut server_vec: Vec<AniKotoServerLink> = vec![];
         for server in servers{
             let url = self.resolve_server(&server, &episode_url).await?;
             let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
-            //dbg!(&sources);
+            if let Some(tracks) = sources["tracks"].as_array(){
+                for track in tracks{
+                    let default = track["default"].as_bool().unwrap_or_default();
+                    let link = track["file"].as_str().unwrap_or_default().to_string();
+                    let label = track["label"].as_str().unwrap_or_default().to_string();
+                    let subtitle_data = AniKotoSubtitleLink{
+                        default,
+                        link,
+                        label
+                    };
+                    caption_vec.push(subtitle_data)
+
+                }
+            }
             if let Some(source_url) = sources["sources"]["file"].as_str(){
                 let url = Url::parse(&url)?;
                 let origin = &url.origin().ascii_serialization();
@@ -324,7 +346,10 @@ impl AniKotoClient {
             }
             
         }
-        let anikoto_links = AniKotoLinks{streams: Some(server_vec)};
+        let anikoto_links = AniKotoLinks{
+            streams: if !server_vec.is_empty() {Some(server_vec)} else {None},
+            subs: if !caption_vec.is_empty() {Some(caption_vec)} else {None}
+        };
 
         Ok(anikoto_links)
     }
@@ -412,7 +437,6 @@ impl AniKotoClient {
         .append_pair("id", &id)
         .append_pair("mode", mode);
         
-        dbg!(&source_url);
         
         let response= self
         .inner
@@ -576,7 +600,6 @@ impl AniKotoClient {
         .text()
         .await?;
         //let mut resolutions = vec![];
-        dbg!(&source_url);
         
         let url = Url::parse(source_url)?;
         let resolution_re = Regex::new(r#"(?i)RESOLUTION=\d+x(\d+)"#)?;
@@ -584,7 +607,6 @@ impl AniKotoClient {
         let lines: Vec<_> = response.lines().collect();
         let mut resolutions = vec![];
         for (index, line) in lines.iter().enumerate(){
-            dbg!(&line);
             if !line.contains("#EXT-X-STREAM-INF"){
                 continue;
             }
@@ -599,7 +621,6 @@ impl AniKotoClient {
             {
 
                 let stream_url = url.join(path)?.to_string();
-                dbg!(&stream_url);
                 let stream_headers = AniKotoStreamHeaders{
                     referrer: format!("{origin}/"),
                     origin: origin.to_string(),
@@ -616,191 +637,6 @@ impl AniKotoClient {
 
         Ok(resolutions)
     }
-
-    // pub async fn get_episode_m3u8(
-    //     &self,
-    //     mode: &str,
-    //     episode_id: u32,
-    // ) -> Result<AniKotoLinks, Box<dyn Error>> {
-    //     let search_url = format!(
-    //         "{}/api/theme/episode/servers?episodeId={}",
-    //         self.inner.anikoto_api, episode_id
-    //     );
-
-    //     let response: String = self
-    //         .inner
-    //         .http
-    //         .get(&search_url)
-    //         .send()
-    //         .await?
-    //         .text()
-    //         .await?;
-
-    //     let formatted_response = response
-    //         .replace("\\", "")
-    //         .replace("server-item", "\nserver-item");
-        
-
-    //     let zoko_pattern = format!(
-    //         ".*data-type=\"{mode}\".*data-server-name=\"ZokoAnime\".*data-hash=\"([^\"]*)\".*"
-    //     );
-    //     let zoko_re = Regex::new(&zoko_pattern)?;
-    //     let mut links = AniKotoLinks::default();
-    //     if let Some(caps) = zoko_re.captures(&formatted_response) {
-    //         let hash = &caps[1];
-
-    //         let decoded_bytes = BASE64_STANDARD.decode(hash)?;
-    //         let decoded_hash = String::from_utf8(decoded_bytes)?;
-    //         dbg!(&decoded_hash);
-
-    //         let refr_re = Regex::new(r#"^(https?://[^/]*).*"#)?;
-    //         let refr = match refr_re.captures(&decoded_hash) {
-    //             Some(c) => &c[1].to_string(),
-    //             None => "",
-    //         };
-
-    //         let mal_re = Regex::new(r#".*/mal/([0-9]+)/.*"#)?;
-    //         let mal = match mal_re.captures(&decoded_hash) {
-    //             Some(c) => &c[1].to_string(),
-    //             None => "",
-    //         };
-
-    //         let blob = self.get_blob(&decoded_hash).await?;
-    //         let blob_json: Value = serde_json::from_str(&blob)?;
-    //         //dbg!(&blob_json);
-    //         if let Ok(file) = std::fs::File::create("blob.json") {
-    //             serde_json::to_writer(file, &blob_json);
-    //         };
-    //         let m3u8_master = match blob_json["src"].as_str() {
-    //             Some(x) => x,
-    //             None => "",
-    //         };
-    //         let subtitles = match blob_json["subtitles"].as_array() {
-    //             Some(a) => a,
-    //             None => &vec![],
-    //         };
-    //         let mut sub_list = vec![];
-    //         for sub in subtitles {
-    //             let y = serde_json::from_value::<Subtitles>(sub.clone())?;
-    //             sub_list.push(y);
-    //         }
-    //         let playlist = self.get_playlist(m3u8_master, &refr).await?;
-            
-    //         &dbg!(&refr);
-    //         links = self.get_video_link(&m3u8_master, &refr, sub_list).await?;
-    //     }
-
-    //     Ok(links)
-    // }
-
-    // async fn get_blob(&self, hash: &str) -> Result<String, Box<dyn Error>> {
-    //     let mut blob_bytes = vec![];
-    //     let mut blob = String::new();
-
-    //     let mut key = vec![
-    //         111, 116, 97, 107, 117, 45, 101, 109, 98, 101, 100, 45, 118, 49,
-    //     ];
-
-    //     let response: String = self.inner.http.get(hash).send().await?.text().await?;
-    //     let blob_re = Regex::new(r#".*window.__P="([^"]*)".*"#)?;
-    //     if let Some(blob_caps) = blob_re.captures(&response) {
-    //         let encoded = &blob_caps[1];
-    //         let decoded_bytes = BASE64_STANDARD.decode(encoded)?;
-    //         for byte in decoded_bytes {
-    //             let char = byte ^ key[0];
-    //             blob_bytes.push(char);
-
-    //             let first = key.remove(0);
-    //             key.push(first);
-    //         }
-    //         blob = String::from_utf8(blob_bytes)?;
-    //     }
-
-    //     Ok(blob)
-    // }
-
-    // async fn get_playlist(
-    //     &self,
-    //     m3u8_master: &str,
-    //     referrer: &str
-    // ) -> Result<String, Box<dyn Error>> {
-    //     let response = self
-    //         .inner
-    //         .http
-    //         .get(m3u8_master)
-    //         .header(reqwest::header::REFERER, referrer)
-    //         .send()
-    //         .await?
-    //         .text()
-    //         .await?;
-    //     dbg!(&response);
-    
-    //     Ok(String::new())
-    // }
-
-    // async fn get_video_link(
-    //     &self,
-    //     link: &str,
-    //     referrer: &str,
-    //     subtitles: Vec<Subtitles>,
-    // ) -> Result<AniKotoLinks, Box<dyn Error>> {
-    //     //dbg!(link);
-    //     let link_response = self
-    //         .inner
-    //         .http
-    //         .get(link)
-    //         .header(reqwest::header::REFERER, referrer)
-    //         .send()
-    //         .await?
-    //         .text()
-    //         .await?;
-    //     //dbg!(&link_response);
-    //     let mut link_map: Vec<AniKotoEpisodeLink> = vec![];
-    //     let mut audio: Vec<AniKotoAudioLink> = vec![];
-    //     let lines: Vec<&str> = link_response.lines().map(|s| s.trim()).collect();
-        
-    //     for line in lines {
-    //         dbg!(&line);
-    //         if line.contains("TYPE=AUDIO"){
-    //             let split: Vec<&str> = line.split(",").collect();
-    //             let group_id = split[1].replace("GROUP-ID=", "").replace("\"", "");
-    //             let lang_name= split[2].replace("NAME=", "").replace("\"", "");
-    //             let lang_short = split[3].replace("LANGUAGE=", "").replace("\"", "");
-    //             let def = split[4].replace("DEFAULT=", "").replace("\"", "");
-    //             let auto_select = split[5].replace("AUTOSELECT=", "").replace("\"", "");
-    //             let uri = split[6].replace("URI=", "").replace("\"", "");
-    //             let link_stub = link.replace("master.m3u8", "");
-    //             let audio_link = AniKotoAudioLink{
-    //                 group_id,
-    //                 lang_name,
-    //                 lang_short,
-    //                 uri: format!("{link_stub}{uri}"),
-    //                 def: if def == "YES" {true} else {false},
-    //                 auto_select: if auto_select == "YES" {true} else {false}
-    //             };
-    //             audio.push(audio_link);
-    //         }
-    //         if !line.starts_with("#") {
-    //             let split: Vec<&str> = line.split("/").collect();
-    //             let resolution = format!("{}p", split[0]);
-    //             let link_stub = link.replace("master.m3u8", "");
-    //             let link = format!("{link_stub}{line}");
-    //             let episodes = AniKotoEpisodeLink {
-    //                 quality: resolution,
-    //                 referrer: referrer.to_string(),
-    //                 embed_url: link,
-    //                 sub: subtitles.clone(),
-    //             };
-    //             link_map.push(episodes);
-    //         }
-            
-    //     }
-    //     let links = AniKotoLinks{
-    //         episodes: Some(link_map),
-    //         audio: Some(audio)
-    //     };
-    //     Ok(links)
-    // }
 }
 
 fn signed_url(url: &str, secret: &str, ttl: u64) -> Result<String, Box<dyn Error>> {

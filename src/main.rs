@@ -161,6 +161,7 @@ struct Main {
 
     anikoto_show:AniKotoId,
     anikoto_streams: AniKotoLinks,
+    anikoto_subs: Subtitles,
 
     hianime_tx: Sender<HiAnimeId>,
     hianime_rx: Receiver<HiAnimeId>,
@@ -220,6 +221,7 @@ impl Default for Main {
 
             anikoto_show: AniKotoId::default(),
             anikoto_streams: AniKotoLinks::default(),
+            anikoto_subs: Subtitles::default(),
 
             hianime_tx,
             hianime_rx,
@@ -730,6 +732,22 @@ impl eframe::App for Main {
                                 Some(v) => v,
                                 None => vec![]
                             };
+                            let caption_links = match self.anikoto_streams.subs.clone(){
+                                Some(v) => v,
+                                None => vec![]
+                            };
+                            let mut subs: Vec<Subtitles> = vec![];
+                            if !caption_links.is_empty(){
+                                for caption in caption_links{
+                                    let sub_data = Subtitles{
+                                        default: caption.default,
+                                        label: caption.label.clone(),
+                                        lang: caption.label.clone(),
+                                        src: caption.link
+                                    };
+                                    subs.push(sub_data);
+                                }
+                            }
                             
                             if !links.is_empty(){
                                 let streams = &links[0].resolutions;
@@ -758,7 +776,7 @@ impl eframe::App for Main {
                                                 Err(e) => ()
                                             };
                                         }
-                                        match self.spawn_player(&media_title, &stream.url,Some(&stream.headers.referrer), None, &None ){
+                                        match self.spawn_player(&media_title, &stream.url,Some(&stream.headers.referrer), Some(subs.clone()), &None ){
                                             Ok(spawned) => {
                                                 match &mut self.discord_rpc_client{
                                                     Some(client) => {
