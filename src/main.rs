@@ -305,21 +305,66 @@ impl Main {
                 }
                 if subs.is_some(){
                     if let Some(sub) = subs{
-                        let subs_cmd = format!("--sub-file={}", if !sub.is_empty(){&sub[0].src} else {""});
-                        mpv.arg(&subs_cmd);    
+                        if !sub.is_empty(){
+                            let mut sub_list = vec![];
+                            for s in sub{
+                                if s.src.contains("subtitles"){
+                                
+                                    let sub_cmd = format!("--sub-file={}", &s.src);
+                                    if !sub_list.contains(&sub_cmd){
+                                        sub_list.push(sub_cmd);
+                                    }
+                                }
+                            }
+                            for sub in sub_list{
+                                mpv.arg(sub);
+                            }
+                        }
                     }
                 }
+                
                 if audio.is_some(){
                     mpv.arg(&format!("--audio-file={audio_file}"));
                 }
-                mpv.spawn()},
-            VideoPlayer::VLC => process::Command::new("vlc")
-                //.arg(&format!("--http-referrer={referrer}"))
-                .arg(&format!("--meta-title={}", media_title))
+                mpv.spawn()
+                
+            },
+            VideoPlayer::VLC => {
+                let mut vlc = process::Command::new("vlc");
+            
+                vlc.arg(&format!("--meta-title={}", media_title))
                 .arg(media_title)
-                .arg(link)
-                .stderr(Stdio::null())
-                .spawn(),
+                .arg(link);
+                if referrer.is_some(){
+                    let refer = &referrer.unwrap();
+                    vlc.arg(&format!("--http-referrer={refer}"));
+            
+                }
+                if subs.is_some(){
+                    if let Some(sub) = subs{
+                        if !sub.is_empty(){
+                            let mut sub_list = vec![];
+                            for s in sub{
+                                if s.src.contains("subtitles"){
+                                
+                                    let sub_cmd = format!("--sub-file={}", &s.src);
+                                    if !sub_list.contains(&sub_cmd){
+                                        sub_list.push(sub_cmd);
+                                    }
+                                }
+                            }
+                            for sub in sub_list{
+                                vlc.arg(sub);
+                            }
+                        }
+                    }
+                }
+                if audio.is_some(){
+                    vlc.arg(&format!("--input-slave={audio_file}"));
+                }
+                vlc.stderr(Stdio::null())
+                .spawn()
+            }
         };
         spawn
     }
@@ -661,21 +706,6 @@ impl eframe::App for Main {
                     });
             }
             }
-        // if ui.button("Watch Dub").clicked() && let Ok(shows) = get_shows(&user_preferred, &Translation::Dub, &self.config){
-        //         for show in shows{
-        //             if show.name.to_lowercase() == user_preferred.to_ascii_lowercase(){
-        //                 self.selected_show = show.clone();
-        //                     if let Ok(eps) = get_episode_list(&show.id){
-        //                     self.episode_list = eps.clone();
-        //                 }
-        //                 self.previous_page.push(self.pages);
-        //                 self.pages= Pages::Show;
-        //                 self.show_focus = false;
-
-        //             }
-        //         }
-
-        //     }
         }
         });
         if self.stream_provider == StreamProvider::HiAnime{
@@ -736,18 +766,6 @@ impl eframe::App for Main {
                                 Some(v) => v,
                                 None => vec![]
                             };
-                            //let mut subs: Vec<Subtitles> = vec![];
-                            // if !caption_links.is_empty(){
-                            //     for caption in caption_links{
-                            //         let sub_data = Subtitles{
-                            //             default: caption.default,
-                            //             label: caption.label.clone(),
-                            //             lang: caption.label.clone(),
-                            //             src: caption.src
-                            //         };
-                            //         subs.push(sub_data);
-                            //     }
-                            // }
                             
                             if !links.is_empty(){
                                 let streams = &links[0].resolutions;
@@ -768,7 +786,7 @@ impl eframe::App for Main {
                                             Some(title) => title,
                                             None => &"".to_string()
                                         };
-                                        let media_title = format!("\"{} Episode {}\"", show_title, &self.selected_episode);    
+                                        let media_title = format!("{} - Episode {}", show_title, &self.selected_episode);    
                                         if self.player.spawned && self.player.process_id > 0{
                                             #[cfg(unix)]
                                             match process::Command::new("kill").args(["-9", &self.player.process_id.to_string()]).output(){

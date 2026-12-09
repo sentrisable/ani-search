@@ -325,7 +325,7 @@ impl AniKotoClient {
         for server in servers{
             
             let url = self.resolve_server(&server, &episode_url).await?;
-            dbg!(&url);
+            //dbg!(&url);
             let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
            
             if let Some(tracks) = sources["tracks"].as_array(){
