@@ -33,6 +33,7 @@ use ani_search::{
     VideoPlayer, 
     WatchStatus, 
     Subtitles,
+    AudioLink,
     anilist, 
     anilist_search_shows, 
     anilist_user_shows::{self, List}, 
@@ -271,13 +272,13 @@ impl Main {
         link: &str,
         referrer: Option<&str>,
         subs: Option<Vec<Subtitles>>,
-        audio: &Option<Vec<HiAnimeAudioLink>>
+        audio: &Option<Vec<AudioLink>>
     ) -> Result<process::Child, std::io::Error> {
         let audio_file = match audio{
             Some(a) => {
                 let mut uri = String::new();
                 for link in a{
-                    if link.def == true{
+                    if link.default == true{
                         uri = link.uri.clone();
                     }
                 }
@@ -607,7 +608,6 @@ impl eframe::App for Main {
                                 };
                                 let shows = client.search(&show_title).await.expect("Unable to process query");
                                 for s in &shows{
-                                    dbg!(&s);
                                     let _ = tx.send(s.clone());
                                     ctx.request_repaint();
                                     }
@@ -732,26 +732,26 @@ impl eframe::App for Main {
                                 Some(v) => v,
                                 None => vec![]
                             };
-                            let caption_links = match self.anikoto_streams.subs.clone(){
+                            let subs = match self.anikoto_streams.subs.clone(){
                                 Some(v) => v,
                                 None => vec![]
                             };
-                            let mut subs: Vec<Subtitles> = vec![];
-                            if !caption_links.is_empty(){
-                                for caption in caption_links{
-                                    let sub_data = Subtitles{
-                                        default: caption.default,
-                                        label: caption.label.clone(),
-                                        lang: caption.label.clone(),
-                                        src: caption.link
-                                    };
-                                    subs.push(sub_data);
-                                }
-                            }
+                            //let mut subs: Vec<Subtitles> = vec![];
+                            // if !caption_links.is_empty(){
+                            //     for caption in caption_links{
+                            //         let sub_data = Subtitles{
+                            //             default: caption.default,
+                            //             label: caption.label.clone(),
+                            //             lang: caption.label.clone(),
+                            //             src: caption.src
+                            //         };
+                            //         subs.push(sub_data);
+                            //     }
+                            // }
                             
                             if !links.is_empty(){
                                 let streams = &links[0].resolutions;
-                            
+                                let audio = if links[0].audio.is_empty() {None} else {Some(links[0].audio.clone())};
                             for (i, stream) in streams.iter().enumerate(){
                                 let selected = vec![false; streams.len()];
                                 let color = if ui.theme() == egui::Theme::Dark{
@@ -764,7 +764,7 @@ impl eframe::App for Main {
                                 .fill(color);
                                     if ui.add(label).clicked(){
                                         
-                                        let show_title = match &self.ani_db_show.title{
+                                        let show_title = match &self.anikoto_show.title{
                                             Some(title) => title,
                                             None => &"".to_string()
                                         };
@@ -776,7 +776,7 @@ impl eframe::App for Main {
                                                 Err(e) => ()
                                             };
                                         }
-                                        match self.spawn_player(&media_title, &stream.url,Some(&stream.headers.referrer), Some(subs.clone()), &None ){
+                                        match self.spawn_player(&media_title, &stream.url,Some(&stream.headers.referrer), Some(subs.clone()), &audio ){
                                             Ok(spawned) => {
                                                 match &mut self.discord_rpc_client{
                                                     Some(client) => {

@@ -12,7 +12,7 @@ use std::{
     time::Duration
 };
 
-use crate::{DEFAULT_AGENT, Subtitles, Cached};
+use crate::{DEFAULT_AGENT, Subtitles, Cached, AudioLink};
 
 const DEFAULT_HIANIME_API: &str = "https://hianime.at";
 const DEFAULT_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -39,7 +39,7 @@ pub struct HiAnimeEpisode {
 #[derive(Clone, Debug, Default)]
 pub struct HiAnimeLinks {
     pub episodes: Option<Vec<HiAnimeEpisodeLink>>,
-    pub audio: Option<Vec<HiAnimeAudioLink>>,
+    pub audio: Option<Vec<AudioLink>>,
 }
 
 
@@ -361,7 +361,7 @@ impl HiAnimeClient {
             .await?;
         //dbg!(&link_response);
         let mut link_map: Vec<HiAnimeEpisodeLink> = vec![];
-        let mut audio: Vec<HiAnimeAudioLink> = vec![];
+        let mut audio: Vec<AudioLink> = vec![];
         let lines: Vec<&str> = link_response.lines().map(|s| s.trim()).collect();
         
         for line in lines {
@@ -375,13 +375,11 @@ impl HiAnimeClient {
                 let auto_select = split[5].replace("AUTOSELECT=", "").replace("\"", "");
                 let uri = split[6].replace("URI=", "").replace("\"", "");
                 let link_stub = link.replace("master.m3u8", "");
-                let audio_link = HiAnimeAudioLink{
-                    group_id,
+                let audio_link = AudioLink{
+                    default: if def == "YES" {true} else {false},    
                     lang_name,
                     lang_short,
                     uri: format!("{link_stub}{uri}"),
-                    def: if def == "YES" {true} else {false},
-                    auto_select: if auto_select == "YES" {true} else {false}
                 };
                 audio.push(audio_link);
             }

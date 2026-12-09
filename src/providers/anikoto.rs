@@ -1,5 +1,6 @@
 use aria2_core::selector::param_expander;
 use base64::prelude::*;
+use eframe::wgpu::hal::noop::adapter_info;
 use egui::WidgetType::Label;
 use image::imageops::replace;
 use regex::{Regex, RegexBuilder};
@@ -15,7 +16,7 @@ use scraper::{Html, Selector};
 
 use url::Url;
 
-use crate::{DEFAULT_AGENT, Subtitles, Cached};
+use crate::{DEFAULT_AGENT, Subtitles, Cached, AudioLink};
 
 const DEFAULT_ANIKOTO_API: &str = "https://anikoto.cz";
 const DEFAULT_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -46,7 +47,7 @@ pub struct AniKotoEpisode {
 #[derive(Clone, Debug, Default)]
 pub struct AniKotoLinks {
     pub streams: Option<Vec<AniKotoServerLink>>,
-    pub subs: Option<Vec<AniKotoSubtitleLink>>
+    pub subs: Option<Vec<Subtitles>>
 }
 
 
@@ -68,15 +69,10 @@ struct AnikotoDecoder{
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AniKotoServerLink {
     pub name: String,
-    pub resolutions: Vec<AniKotoStreamLink>
+    pub resolutions: Vec<AniKotoStreamLink>,
+    pub audio: Vec<AudioLink>
 }
 
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct AniKotoSubtitleLink {
-    pub default: bool,
-    pub link: String,
-    pub label: String,
-}
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AniKotoStreamLink {
@@ -86,7 +82,14 @@ pub struct AniKotoStreamLink {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct AniKotoAudioLink {
+    pub default: bool,
+    pub name: String,
+    pub lang: String,
+    pub url: String,
+}
 
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AniKotoStreamHeaders{
     pub referrer: String,
     pub origin: String,
@@ -167,7 +170,7 @@ impl AniKotoClient {
         let title = query;    
         let query = query.trim().replace(" ", "+").to_lowercase();
         let search_url = format!("{}/filter?keyword={}", self.inner.anikoto_api, query);
-        dbg!(&search_url);
+        ////dbg!(&search_url);
         let response = self
             .inner
             .http
@@ -317,20 +320,24 @@ impl AniKotoClient {
         .await?;
         let json:Value = serde_json::from_str(&response)?;
         let servers = self.parse_streams(&json, mode)?;
-        let mut caption_vec: Vec<AniKotoSubtitleLink> = vec![];
+        let mut caption_vec: Vec<Subtitles> = vec![];
         let mut server_vec: Vec<AniKotoServerLink> = vec![];
         for server in servers{
+            
             let url = self.resolve_server(&server, &episode_url).await?;
+            dbg!(&url);
             let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
+           
             if let Some(tracks) = sources["tracks"].as_array(){
                 for track in tracks{
                     let default = track["default"].as_bool().unwrap_or_default();
                     let link = track["file"].as_str().unwrap_or_default().to_string();
                     let label = track["label"].as_str().unwrap_or_default().to_string();
-                    let subtitle_data = AniKotoSubtitleLink{
-                        default,
-                        link,
-                        label
+                    let subtitle_data = Subtitles{
+                        default,                        
+                        label: label.clone(),
+                        lang: label.clone(),
+                        src: link,
                     };
                     caption_vec.push(subtitle_data)
 
@@ -339,9 +346,13 @@ impl AniKotoClient {
             if let Some(source_url) = sources["sources"]["file"].as_str(){
                 let url = Url::parse(&url)?;
                 let origin = &url.origin().ascii_serialization();
-                let streams = self.parse_source_url(origin, source_url).await?;
+                let (streams, audio) = self.parse_source_url(origin, source_url).await?;
                 server_vec.push(
-                AniKotoServerLink { name: server.label, resolutions: streams }
+                AniKotoServerLink { 
+                    name: server.label, 
+                    resolutions: streams,
+                    audio: audio
+                }
             );    
             }
             
@@ -415,7 +426,7 @@ impl AniKotoClient {
         episode_url: &str,
         mode: &str
     )-> Result<Value, Box<dyn Error>>{
-        dbg!(&embed);
+        //dbg!(&embed);
         let url = Url::parse(embed)?;
         let origin = url.origin().ascii_serialization();
         let html = self
@@ -450,6 +461,8 @@ impl AniKotoClient {
         .await?
         .text()
         .await?;
+
+        
 
         let mut response_json: Value = serde_json::from_str(&response)?;
         let encoding = &response_json["enc"];
@@ -511,6 +524,7 @@ impl AniKotoClient {
                 recursively_sign(&mut decrypted, &decoder.secret, decoder.ttl);
                 response_json.as_object_mut().unwrap().insert("sources".to_string(), decrypted);
             }
+        
         Ok(response_json)
     }
 
@@ -586,7 +600,7 @@ impl AniKotoClient {
         &self,
         origin: &str,
         source_url: &str
-    )-> Result<Vec<AniKotoStreamLink>, Box<dyn Error>>{
+    )-> Result<(Vec<AniKotoStreamLink>, Vec<AudioLink>), Box<dyn Error>>{
         let response =
         self
         .inner
@@ -599,18 +613,17 @@ impl AniKotoClient {
         .await?
         .text()
         .await?;
-        //let mut resolutions = vec![];
         
         let url = Url::parse(source_url)?;
         let resolution_re = Regex::new(r#"(?i)RESOLUTION=\d+x(\d+)"#)?;
-        
+        let audio_re = Regex::new(r#"(?i)NAME="([a-zA-Z]+)",DEFAULT=([A-Z]+).*LANGUAGE="([a-zA-Z]+)".*URI="([a-zA-Z0-9.\/]+)""#)?;
         let lines: Vec<_> = response.lines().collect();
         let mut resolutions = vec![];
+        let mut audio = vec![];
         for (index, line) in lines.iter().enumerate(){
-            if !line.contains("#EXT-X-STREAM-INF"){
-                continue;
-            }
-            let stream_res = resolution_re
+            //dbg!(&line);
+            if line.contains("#EXT-X-STREAM-INF"){
+                let stream_res = resolution_re
                 .captures(line)
                 .map(|caps| format!("{}p", &caps[1]))
                 .unwrap_or_else(||"No Resolution".to_string());
@@ -633,9 +646,27 @@ impl AniKotoClient {
                 resolutions.push(stream)
 
             }
+            } else if line.contains("#EXT-X-MEDIA") {
+                if let Some(audio_cap) = audio_re.captures(line){
+                    let default = if audio_cap[2].contains("N"){false} else {true};
+                    let name = &audio_cap[1];
+                    let lang = &audio_cap[2];
+                    let url = url.join(&audio_cap[4])?.to_string();
+                    let audio_link = AudioLink{
+                        default,
+                        lang_name: name.to_string(),
+                        lang_short: lang.to_string(),
+                        uri: url
+                    };
+                    audio.push(audio_link);
+                }
+            } else {
+                continue;
+           
+            }
         }
 
-        Ok(resolutions)
+        Ok((resolutions, audio))
     }
 }
 

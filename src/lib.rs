@@ -39,6 +39,15 @@ pub struct Subtitles {
 
 }
 
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct AudioLink {
+    pub default: bool,
+    pub uri: String,
+    pub lang_name: String,
+    pub lang_short: String,
+}
+
 #[derive(Clone, Debug)]
 struct Cached<T> {
     expires_at: Instant,
