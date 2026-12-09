@@ -16,7 +16,7 @@ use scraper::{Html, Selector};
 
 use url::Url;
 
-use crate::{DEFAULT_AGENT, Subtitles, Cached, AudioLink};
+use crate::{AudioLink, Cached, DEFAULT_AGENT, Subtitles, clean_string};
 
 const DEFAULT_ANIKOTO_API: &str = "https://anikoto.cz";
 const DEFAULT_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
@@ -70,7 +70,7 @@ struct AnikotoDecoder{
 pub struct AniKotoServerLink {
     pub name: String,
     pub resolutions: Vec<AniKotoStreamLink>,
-    pub audio: Vec<AudioLink>
+    pub audio: Option<Vec<AudioLink>>
 }
 
 
@@ -203,17 +203,31 @@ impl AniKotoClient {
                 //let split_pos = caps[1].char_indices().nth_back(4).unwrap().0;
                 let anime_id = &caps[1];
                 let anime_title = &caps[2];
+                let test_anime_title = clean_string(anime_title).to_lowercase();
+                let test_title = clean_string(&title).to_lowercase();
+                if test_anime_title.contains("uncensored"){
+                    if test_anime_title.replace("uncensored", "") == test_title{
+                        let episodes = self.get_episodes(&anime_id).await?;
+                        let show_id = AniKotoId {
+                            anikoto_id: Some(anime_id.to_string()),
+                            title: Some(anime_title.to_string()),
+                            episodes,
+                        };
+                        results.push(show_id);    
+                    }    
+                } else {
+                    if test_anime_title == test_title{
+                        let episodes = self.get_episodes(&anime_id).await?;
+                        let show_id = AniKotoId {
+                            anikoto_id: Some(anime_id.to_string()),
+                            title: Some(anime_title.to_string()),
 
-                if anime_title == title{
-                    let episodes = self.get_episodes(&anime_id).await?;
-                    let show_id = AniKotoId {
-                        anikoto_id: Some(anime_id.to_string()),
-                        title: Some(anime_title.to_string()),
-
-                        episodes,
-                    };
-                    results.push(show_id);    
-                }       
+                            episodes,
+                        };
+                        results.push(show_id);    
+                    }       
+                }
+                    
             };
         }
         Ok(results)
@@ -322,45 +336,49 @@ impl AniKotoClient {
         let servers = self.parse_streams(&json, mode)?;
         let mut caption_vec: Vec<Subtitles> = vec![];
         let mut server_vec: Vec<AniKotoServerLink> = vec![];
-        for server in servers{
-            
-            let url = self.resolve_server(&server, &episode_url).await?;
-            //dbg!(&url);
-            let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
-           
-            if let Some(tracks) = sources["tracks"].as_array(){
-                for track in tracks{
-                    let default = track["default"].as_bool().unwrap_or_default();
-                    let link = track["file"].as_str().unwrap_or_default().to_string();
-                    let label = track["label"].as_str().unwrap_or_default().to_string();
-                    let subtitle_data = Subtitles{
-                        default,                        
-                        label: label.clone(),
-                        lang: label.clone(),
-                        src: link,
-                    };
-                    caption_vec.push(subtitle_data)
 
+        for server in servers{
+            if server.label.contains("HD") || server.label.contains("Vidstream"){
+
+                let url = self.resolve_server(&server, &episode_url).await?;
+                let sources = self.extract_source(&url, &server.label, &episode_url, mode).await?;
+                if let Some(tracks) = sources["tracks"].as_array(){
+                    for track in tracks{
+                        let default = track["default"].as_bool().unwrap_or_default();
+                        let link = track["file"].as_str().unwrap_or_default().to_string();
+                        let label = track["label"].as_str().unwrap_or_default().to_string();
+                        let subtitle_data = Subtitles{
+                            default,                        
+                            label: label.clone(),
+                            lang: label.clone(),
+                            src: link,
+                        };
+                        caption_vec.push(subtitle_data)
+
+                    }
                 }
-            }
-            if let Some(source_url) = sources["sources"]["file"].as_str(){
-                let url = Url::parse(&url)?;
-                let origin = &url.origin().ascii_serialization();
-                let (streams, audio) = self.parse_source_url(origin, source_url).await?;
-                server_vec.push(
-                AniKotoServerLink { 
-                    name: server.label, 
-                    resolutions: streams,
-                    audio: audio
+                if let Some(source_url) = sources["sources"]["file"].as_str(){
+                    let url = Url::parse(&url)?;
+                    let origin = &url.origin().ascii_serialization();
+                    let (streams, audio) = self.parse_source_url(origin, source_url).await?;
+                    server_vec.push(
+                    AniKotoServerLink { 
+                        name: server.label, 
+                        resolutions: streams,
+                        audio: audio
+                    }
+                );    
                 }
-            );    
             }
             
         }
+        dbg!(&server_vec);
+        dbg!(&caption_vec);
         let anikoto_links = AniKotoLinks{
             streams: if !server_vec.is_empty() {Some(server_vec)} else {None},
             subs: if !caption_vec.is_empty() {Some(caption_vec)} else {None}
         };
+
 
         Ok(anikoto_links)
     }
@@ -600,7 +618,7 @@ impl AniKotoClient {
         &self,
         origin: &str,
         source_url: &str
-    )-> Result<(Vec<AniKotoStreamLink>, Vec<AudioLink>), Box<dyn Error>>{
+    )-> Result<(Vec<AniKotoStreamLink>, Option<Vec<AudioLink>>), Box<dyn Error>>{
         let response =
         self
         .inner
@@ -665,7 +683,8 @@ impl AniKotoClient {
            
             }
         }
-
+        
+        let audio = if audio.is_empty() {None} else {Some(audio)};
         Ok((resolutions, audio))
     }
 }

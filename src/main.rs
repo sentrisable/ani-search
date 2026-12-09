@@ -635,6 +635,7 @@ impl eframe::App for Main {
                             let show_title = user_preferred.clone();
                             let title = title.clone();
                             self.mode = String::from("sub");
+                            let allow_adult = self.config.app_settings.allow_adult;
                             tokio::spawn(async move{
                                 let english = match &title.english{
                                     Some(e) => e.to_string().chars().filter(|c| c.is_alphanumeric()).collect(),
@@ -653,7 +654,17 @@ impl eframe::App for Main {
                                 };
                                 let shows = client.search(&show_title).await.expect("Unable to process query");
                                 for s in &shows{
-                                    let _ = tx.send(s.clone());
+                                    if allow_adult == true{
+                                        if let Some(title) = &s.title{
+                                            if title.to_lowercase().contains("uncensored"){
+                                                tx.send(s.clone());
+                                            } else {
+                                                tx.send(s.clone());
+                                            }
+                                        }
+                                    } else {
+                                        tx.send(s.clone());
+                                    }
                                     ctx.request_repaint();
                                     }
                                 });
@@ -720,13 +731,14 @@ impl eframe::App for Main {
         }
         
 
-        let title = match &self.ani_db_show.title{
-        Some(t) => t,
-            None => &"No Title Available".to_string()
-        };
+        // let title = match &self.anikoto_show.title{
+        //     Some(t) => t,
+        //     None => &"No Title Available".to_string()
+        // };
+        // dbg!(title);
 
 
-
+        
         match &self.anikoto_show.episodes{
             Some(episodes) => {
                 let selected = vec![false; episodes.len()];
@@ -769,7 +781,8 @@ impl eframe::App for Main {
                             
                             if !links.is_empty(){
                                 let streams = &links[0].resolutions;
-                                let audio = if links[0].audio.is_empty() {None} else {Some(links[0].audio.clone())};
+
+                                let audio = links[0].audio.clone();
                             for (i, stream) in streams.iter().enumerate(){
                                 let selected = vec![false; streams.len()];
                                 let color = if ui.theme() == egui::Theme::Dark{
