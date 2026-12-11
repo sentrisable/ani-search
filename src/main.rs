@@ -340,27 +340,28 @@ impl Main {
                     vlc.arg(&format!("--http-referrer={refer}"));
             
                 }
+
+                if audio.is_some(){
+                    vlc.arg(&format!(":input-slave={audio_file}"));
+                }
                 if subs.is_some(){
                     if let Some(sub) = subs{
                         if !sub.is_empty(){
-                            let mut sub_list = vec![];
-                            for s in sub{
+                            let mut sub_list: Vec<String> = vec![];
+                            for (i,s) in sub.iter().enumerate(){
                                 if s.src.contains("subtitles"){
-                                
-                                    let sub_cmd = format!("--sub-file={}", &s.src);
-                                    if !sub_list.contains(&sub_cmd){
-                                        sub_list.push(sub_cmd);
+                                    if !sub_list.contains(&s.src){
+                                        sub_list.push(format!("{}", s.src));
                                     }
                                 }
+                                
                             }
-                            for sub in sub_list{
-                                vlc.arg(sub);
-                            }
+                            vlc.arg(format!(":input-slave={}", sub_list.join("#")));
+                            // for sub in sub_list{
+                            //     vlc.arg(sub);
+                            // }
                         }
                     }
-                }
-                if audio.is_some(){
-                    vlc.arg(&format!("--input-slave={audio_file}"));
                 }
                 vlc.stderr(Stdio::null())
                 .spawn()
