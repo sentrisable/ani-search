@@ -181,7 +181,8 @@ impl AniKotoClient {
             .await?
             .replace("\n", " ");
         
-        let mut results = Vec::new();
+        let mut results = vec![];
+        //let mut show_season = vec![];
         // let content_before_sidebar = match response.as_str().find("id=\"main-sidebar\"") {
         //     Some(index) => &response[..index],
         //     None => &response,
@@ -192,10 +193,11 @@ impl AniKotoClient {
             "\n<div class=\"info\">",
         ); //Structure text at film detail divs
         
-        // std::fs::write("./response.txt", &structed_lines);
+        #[cfg(debug_assertions)]
+        std::fs::write("./response.txt", &structed_lines);
 
         let data_jp_regex = Regex::new(
-            r#"href="https:\/\/anikoto.cz\/watch\/([a-zA-Z0-9-]+)\/ep-1" data-jp="([a-zA-Z0-9!@#$%^&*() ]+)""#,
+            r#"href="https:\/\/anikoto.cz\/watch\/([a-zA-Z0-9-]+)\/ep-1" data-jp="([a-zA-Z0-9-,!@#$%^&*() ]+)""#,
         )?;
 
         for line in structed_lines.lines() {
@@ -203,8 +205,13 @@ impl AniKotoClient {
                 //let split_pos = caps[1].char_indices().nth_back(4).unwrap().0;
                 let anime_id = &caps[1];
                 let anime_title = &caps[2];
+
+                
                 let test_anime_title = clean_string(anime_title).to_lowercase();
                 let test_title = clean_string(&title).to_lowercase();
+                                
+                dbg!(&test_title);
+                dbg!(&test_anime_title);
                 if test_anime_title.contains("uncensored"){
                     if test_anime_title.replace("uncensored", "") == test_title{
                         let episodes = self.get_episodes(&anime_id).await?;
@@ -227,6 +234,16 @@ impl AniKotoClient {
                         results.push(show_id);    
                     }       
                 }
+                if test_anime_title.contains("season") && test_anime_title.contains(&test_title){
+                    let episodes = self.get_episodes(&anime_id).await?;
+                    let show_id = AniKotoId {
+                        anikoto_id: Some(anime_id.to_string()),
+                        title: Some(anime_title.to_string()),
+                        episodes,
+                    };
+                    results.push(show_id);  
+                }
+                //dbg!(&show_season);
                     
             };
         }

@@ -145,6 +145,7 @@ struct Main {
     episode_list: episodes::AvailableEpisodesDetail,
     show_info: animeschedule::Anime,
     selected_show: Edge,
+    selected_season: i32,
     selected_episode: String,
     selected_episode_urls: Vec<(String, Vec<(i32, String)>)>,
     player: Player,
@@ -163,6 +164,8 @@ struct Main {
     anikoto_show:AniKotoId,
     anikoto_streams: AniKotoLinks,
     anikoto_subs: Subtitles,
+    anikoto_seasons: Vec<AniKotoId>,
+    
 
     hianime_tx: Sender<HiAnimeId>,
     hianime_rx: Receiver<HiAnimeId>,
@@ -172,6 +175,10 @@ struct Main {
 
     anikoto_tx: Sender<AniKotoId>,
     anikoto_rx: Receiver<AniKotoId>,
+
+    anikoto_seasons_tx: Sender<Vec<AniKotoId>>,
+    anikoto_seasons_rx: Receiver<Vec<AniKotoId>>,
+
 
     anikoto_stream_tx: Sender<AniKotoLinks>,
     anikoto_stream_rx: Receiver<AniKotoLinks>,
@@ -184,6 +191,8 @@ impl Default for Main {
         let (hianime_tx, hianime_rx) = std::sync::mpsc::channel();
         let (hianime_quality_tx, hianime_quality_rx) = std::sync::mpsc::channel();
         let (anikoto_tx, anikoto_rx) = std::sync::mpsc::channel();
+        let (anikoto_seasons_tx, anikoto_seasons_rx) = std::sync::mpsc::channel();
+        
         let (anikoto_stream_tx, anikoto_stream_rx) = std::sync::mpsc::channel();
         
         Self {
@@ -204,6 +213,7 @@ impl Default for Main {
             show_focus: false,
             show_info: animeschedule::Anime::default(),
             selected_show: Edge::default(),
+            selected_season: 1,
             selected_episode: Default::default(),
             selected_episode_urls: Vec::new(),
             episode_list: episodes::AvailableEpisodesDetail::default(),
@@ -223,6 +233,7 @@ impl Default for Main {
             anikoto_show: AniKotoId::default(),
             anikoto_streams: AniKotoLinks::default(),
             anikoto_subs: Subtitles::default(),
+            anikoto_seasons: Vec::new(),
 
             hianime_tx,
             hianime_rx,
@@ -231,6 +242,8 @@ impl Default for Main {
 
             anikoto_tx,
             anikoto_rx,
+            anikoto_seasons_tx,
+            anikoto_seasons_rx,
             anikoto_stream_tx,
             anikoto_stream_rx,
         }
@@ -411,13 +424,15 @@ impl Main {
                                                                     }
                                                                 }
                                                                 dbg!(&self.ani_db_show);
-                                                                if self.ani_db_show.episodes.is_some(){
+                                                                if self.ani_db_show.episodes.is_some() || self.anikoto_show.episodes.is_some(){
                                                                     dbg!("CLEAR EPISODES");
                                                                     self.ani_db_show.episodes = None;
+                                                                    self.anikoto_show.episodes = None;
                                                                 }
-                                                                if self.episode_quality.episodes.is_some(){
+                                                                if self.episode_quality.episodes.is_some() || self.anikoto_streams.streams.is_some(){
                                                                     dbg!("CLEAR QUALITY");
                                                                     self.episode_quality = HiAnimeLinks::default();
+                                                                    self.anikoto_streams = AniKotoLinks::default();
 
                                                                 }
                                                                 self.anilist_selected_show = media.clone();
@@ -632,6 +647,7 @@ impl eframe::App for Main {
                     StreamProvider::AniKoto => {
                         if let Ok(client) = AniKotoClient::new(){
                             let tx =self.anikoto_tx.clone();
+                            let season_tx = self.anikoto_seasons_tx.clone();
                             let ctx = ui.ctx().clone();
                             let show_title = user_preferred.clone();
                             let title = title.clone();
@@ -654,21 +670,40 @@ impl eframe::App for Main {
                                     }
                                 };
                                 let shows = client.search(&show_title).await.expect("Unable to process query");
+                                let mut seasons = vec![];
+                                let mut selected_show = vec![];
                                 for s in &shows{
-                                    if allow_adult == true{
-                                        if let Some(title) = &s.title{
+                                    
+                                    if let Some(title) = &s.title{
+                                        if allow_adult == true{
                                             if title.to_lowercase().contains("uncensored"){
-                                                tx.send(s.clone());
+                                                if title.to_lowercase().contains("season"){
+                                                    seasons.push(s.clone());
+                                                } else {
+                                                    selected_show.push(s.clone());
+                                            
+                                                }
                                             } else {
-                                                tx.send(s.clone());
+                                                if title.to_lowercase().contains("season"){
+                                                    seasons.push(s.clone());
+                                                } else {
+                                                    selected_show.push(s.clone());
+                                                }
+                                            }
+                                        } else {
+                                            if title.to_lowercase().contains("season"){
+                                                seasons.push(s.clone());
+                                            } else {
+                                                selected_show.push(s.clone());
                                             }
                                         }
-                                    } else {
-                                        tx.send(s.clone());
                                     }
+                                    
+                                    tx.send(selected_show[0].clone());
+                                    season_tx.send(seasons.clone());
                                     ctx.request_repaint();
-                                    }
-                                });
+                                }
+                            });
                         }
 
                     }
@@ -729,6 +764,15 @@ impl eframe::App for Main {
             if let Ok(show) = self.anikoto_rx.try_recv(){
                 self.anikoto_show = show;
             }
+            if let Ok(mut seasons) = self.anikoto_seasons_rx.try_recv(){
+                if !seasons.is_empty(){
+                    seasons.insert(0, self.anikoto_show.clone());
+                    dbg!(&seasons);
+                    self.anikoto_seasons = seasons;
+
+            
+                }
+            }
         }
         
 
@@ -738,8 +782,27 @@ impl eframe::App for Main {
         // };
         // dbg!(title);
 
+        if !self.anikoto_seasons.is_empty(){
+            let total_seasons = self.anikoto_seasons.len();
+            let selected = vec![false; total_seasons];
+            ui.horizontal(|ui|{
+                for i in 0..total_seasons{
+                    if ui.selectable_label(selected[i], format!("Season {}", i+1)).clicked(){
+                        dbg!(i);
+                        self.selected_season = (i+1) as i32;
+                        self.anikoto_show = self.anikoto_seasons[i].clone();
+                        if self.anikoto_streams.streams.is_some(){
+                        //CLEAR STREAMS
+                        self.anikoto_streams = AniKotoLinks::default();
+                    }
+                    }
+                    
+                }        
+            });
+            ui.label(format!("Current Selected Season: {}", self.selected_season));
+            
+        }
 
-        
         match &self.anikoto_show.episodes{
             Some(episodes) => {
                 let selected = vec![false; episodes.len()];
@@ -1056,9 +1119,10 @@ impl eframe::App for Main {
         if ui.selectable_label(selected_state[i], user_preferred).clicked(){
         self.anilist_selected_show = media.clone();
         dbg!(&self.ani_db_show);
-        if self.ani_db_show.episodes.is_some(){
+        if self.ani_db_show.episodes.is_some() || self.anikoto_show.episodes.is_some(){
         dbg!("CLEAR EPISODES");
         self.ani_db_show.episodes = None;
+        self.anikoto_show.episodes = None;
 
         }
         self.show_focus = true;
